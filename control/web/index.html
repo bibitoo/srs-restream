@@ -92,6 +92,10 @@
   .layout-pick .lp{border:1px solid var(--line);border-radius:8px;padding:8px 6px;text-align:center;cursor:pointer;font-size:12px;background:#fff}
   .layout-pick .lp.on{border-color:var(--accent);background:#eef4ff;color:var(--accent);font-weight:600}
   .layout-pick .lp svg{display:block;margin:0 auto 4px}
+  /* 缺密钥/密钥不对时的提示条：替代「每 5 秒弹一次输入框」 */
+  #keybar{display:none;align-items:center;justify-content:center;flex-wrap:wrap;gap:10px;
+          background:#fff7e6;border-bottom:1px solid #ffd8a8;color:#8a4b00;font-size:13px;padding:8px 16px}
+  #keybar.on{display:flex}
   @media (max-width:720px){.row2,.row3{grid-template-columns:1fr}.layout-pick{grid-template-columns:repeat(3,1fr)}}
 </style>
 </head>
@@ -102,6 +106,11 @@
   <button class="btn" onclick="changeKey()" title="服务访问密钥（桌面可覆盖）">密钥</button>
   <button class="btn" onclick="loadAll(true)">刷新</button>
 </header>
+
+<div id="keybar">
+  <span>需要访问密钥才能加载数据（初始为 jetool，可由捷兔桌面覆盖）。</span>
+  <button class="btn sm primary" onclick="changeKey()">输入密钥</button>
+</div>
 
 <nav class="tabs" id="tabs">
   <button data-tab="streams" class="active">直播流</button>
@@ -205,18 +214,52 @@ function withKey(url) {
   return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'key=' + encodeURIComponent(ACCESS_KEY);
 }
 
-// 401 时弹密钥输入框
+// ---- 401 与密钥输入：一次进门只要输入一次 ----
+//
+// 为什么要专门管这件事（历史 bug）：
+//   首屏 loadAll 是 7 个并发请求（overview/streams/jobs/targets/recordings/settings/layouts），
+//   服务端对每个请求各回一个 401。旧实现让每个 401 自己弹 prompt —— 不含密钥直接
+//   打开网页入口时会连弹 7 个输入框；只要其中有一次点了取消，Promise.all 整体 reject，
+//   首屏一个字段都渲染不出来，5 秒后的自动刷新又来一轮，于是「key 明明填对了却像没生效，
+//   要反复输入好几次」。捷兔桌面打开时入口带 ?key=<口令>，首屏就有密钥，所以从不触发。
+//
+// 现在三条规则：
+//   1) 同一个密钥已经被服务端拒过一次就不再弹（failedKeys）→ 7 个并发 401 只会问一次；
+//   2) 请求实际用的密钥和当前密钥不同（说明用户刚输入过新密钥）→ 静默重试，不打扰；
+//   3) 后台 5 秒轮询（opts.silent）一律不弹框，失败改为挂页面横幅。
+const failedKeys = new Set(); // 已被服务端拒绝过的密钥，不再重复弹框
+
+// 弹一次输入框。返回 true 表示「密钥已改成一个新值」，调用方应重试。
+// prompt 是同步阻塞的，所以并发 401 只会有第一个真正弹框，其余走上面的规则 1/2。
 function askAccessKey(msg) {
   const v = prompt((msg || '需要访问密钥') + '\n\n请输入访问密钥（初始为 jetool，可由捷兔桌面覆盖）：', ACCESS_KEY || '');
-  if (v === null) return false;
+  if (v === null) return Promise.resolve(false);
   setAccessKey(v.trim());
-  return true;
+  if (!ACCESS_KEY) return Promise.resolve(false);
+  // 用户亲手给的密钥：若服务端仍拒绝，不再自动弹第二次，交给横幅
+  failedKeys.add(ACCESS_KEY);
+  return Promise.resolve(true);
 }
+
+// 缺密钥时挂在页面顶部的横幅（比每 5 秒弹一次 prompt 友好）
+function showKeyBanner(on) {
+  const el = document.getElementById('keybar');
+  if (el) el.className = on ? 'on' : '';
+}
+
+function AuthError(message) {
+  const e = new Error(message || '未授权：访问密钥无效');
+  e.auth = true;
+  return e;
+}
+
 let refreshTimer = null;
 
-async function api(path, opts = {}, retried) {
+async function api(path, opts = {}, depth = 0) {
+  // 记下「这次请求实际用的密钥」：它和当前 ACCESS_KEY 不一致，说明用户后来换过密钥
+  const sentKey = ACCESS_KEY;
   const headers = { 'Content-Type': 'application/json' };
-  if (ACCESS_KEY) headers['X-Access-Key'] = ACCESS_KEY;
+  if (sentKey) headers['X-Access-Key'] = sentKey;
   const res = await fetch('/api' + path, {
     method: opts.method || 'GET',
     headers: headers,
@@ -225,9 +268,14 @@ async function api(path, opts = {}, retried) {
   let data = null;
   try { data = await res.json(); } catch (e) {}
   if (res.status === 401) {
-    // 密钥不对/没填：提示一次，用户输入后重试
-    if (!retried && askAccessKey('访问密钥无效')) return api(path, opts, true);
-    throw new Error('未授权：访问密钥无效');
+    if (depth >= 2) throw AuthError();
+    // 用户已经输入过新密钥 → 无声重试，不再打扰
+    if (ACCESS_KEY !== sentKey) return api(path, opts, depth + 1);
+    // 这个密钥刚被拒过，或者这是后台轮询 → 不弹框
+    if (failedKeys.has(sentKey) || opts.silent) throw AuthError();
+    failedKeys.add(sentKey);
+    if (await askAccessKey('访问密钥无效')) return api(path, opts, depth + 1);
+    throw AuthError();
   }
   if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
   return data;
@@ -408,11 +456,18 @@ const STATUS_TEXT = {
 };
 
 // ---------- 加载 ----------
-async function loadAll(manual) {
+// loadAll(mode)：
+//   'boot'  —— 首屏，需要密钥时会弹一次输入框
+//   true/'manual' —— 用户点「刷新」，同上
+//   其余（定时轮询 / 操作后回刷）—— 静默：401 不弹框，只挂横幅
+async function loadAll(mode) {
+  const wantsPrompt = mode === 'boot' || mode === true || mode === 'manual';
+  const opt = wantsPrompt ? {} : { silent: true };
+  let needKey = false;
   try {
     const [ov, st, jb, tg, rc, st2, ly] = await Promise.all([
-      api('/overview'), api('/streams'), api('/jobs'), api('/targets'),
-      api('/recordings'), api('/settings'), api('/layouts'),
+      api('/overview', opt), api('/streams', opt), api('/jobs', opt), api('/targets', opt),
+      api('/recordings', opt), api('/settings', opt), api('/layouts', opt),
     ]);
     Object.assign(S, {
       overview: ov, streams: st.streams || [], autoRecord: !!st.auto_record, jobs: jb.jobs || [],
@@ -420,18 +475,21 @@ async function loadAll(manual) {
       settings: st2, layouts: ly.layouts || [],
     });
     renderHead(); renderStreams(); renderJobs(); renderTargets(); renderRecordings(); renderSettings();
-    if (manual) toast('已刷新');
+    showKeyBanner(false);
+    if (mode === true || mode === 'manual') toast('已刷新');
   } catch (e) {
-    toast('加载失败: ' + e.message, true);
+    if (e && e.auth) {
+      needKey = true;
+      showKeyBanner(true);
+      toast('需要访问密钥：点右上角「密钥」输入', true);
+    } else {
+      toast('加载失败: ' + e.message, true);
+    }
   }
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => {
-    // 页面在后台时不刷新，避免无谓的重绘
-    if (document.hidden) { // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false); return; }
-    // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
-  }, 5000);
+  // 缺密钥/密钥不对就别再每 5 秒打一轮 401：停下来等用户输入，输入后由 changeKey 恢复轮询
+  if (needKey) return;
+  refreshTimer = setTimeout(() => loadAll('auto'), 5000);
 }
 
 function renderHead() {
@@ -561,8 +619,7 @@ async function startRecord(key) {
       toast('已开始录制 ' + key + '，文件见「录像库」');
     }
     recFingerprint = '';   // 强制刷新录像库
-    // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
+    loadAll('auto');
   } catch (e) { toast('录制失败: ' + e.message, true); }
 }
 
@@ -573,9 +630,8 @@ async function stopStreamRecord(id, key) {
     await api('/recordings/' + encodeURIComponent(id) + '/stop', { method: 'POST' });
     toast('已停止录制，正在封装…');
     recFingerprint = '';
-    // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
-    setTimeout(() => loadAll(false), 2500);
+    loadAll('auto');
+    setTimeout(() => loadAll('auto'), 2500);
   } catch (e) { toast('停止失败: ' + e.message, true); }
 }
 
@@ -588,8 +644,7 @@ function openManualRecord() {
     const stream = document.getElementById('mr-stream').value.trim();
     if (!stream) { toast('请填写流名', true); return false; }
     await api('/recordings', { method: 'POST', body: { stream } });
-    toast('已开始录制'); // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false); return true;
+    toast('已开始录制'); loadAll('auto'); return true;
   });
 }
 
@@ -674,15 +729,13 @@ async function jobAction(id, action) {
     const r = await api('/jobs/' + id + '/' + action, { method: 'POST' });
     if (r && r.status === 'waiting') toast('任务已启动，正在等待源流上线');
     else toast('操作成功');
-    // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
+    loadAll('auto');
   } catch (e) { toast('操作失败: ' + e.message, true); }
 }
 
 async function delJob(id, name) {
   if (!confirm('删除任务「' + name + '」？正在运行的会被停止。')) return;
-  try { await api('/jobs/' + id, { method: 'DELETE' }); toast('已删除'); // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false); }
+  try { await api('/jobs/' + id, { method: 'DELETE' }); toast('已删除'); loadAll('auto'); }
   catch (e) { toast('删除失败: ' + e.message, true); }
 }
 
@@ -820,8 +873,7 @@ async function openJobModal(id, presetSource) {
     if (job) await api('/jobs/' + job.id, { method: 'PUT', body: payload });
     else await api('/jobs', { method: 'POST', body: payload });
     toast(job ? '已保存' : '任务已创建');
-    // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
+    loadAll('auto');
     return true;
   }, 'wide');
 
@@ -911,15 +963,13 @@ function openTargetModal(id) {
     }
     if (id) await api('/targets/' + id, { method: 'PUT', body: payload });
     else await api('/targets', { method: 'POST', body: payload });
-    toast('已保存'); // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false); return true;
+    toast('已保存'); loadAll('auto'); return true;
   });
 }
 
 async function delTarget(id, name) {
   if (!confirm('删除推流地址「' + name + '」？引用它的任务将失去目标。')) return;
-  try { await api('/targets/' + id, { method: 'DELETE' }); toast('已删除'); // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false); }
+  try { await api('/targets/' + id, { method: 'DELETE' }); toast('已删除'); loadAll('auto'); }
   catch (e) { toast('删除失败: ' + e.message, true); }
 }
 
@@ -1067,26 +1117,22 @@ async function repairRec(btn, id) {
   try {
     const m = await api('/recordings/' + encodeURIComponent(id) + '/repair', { method: 'POST' });
     toast('修复完成，时长 ' + fmtDur(m.duration));
-    // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
+    loadAll('auto');
   } catch (e) {
     toast('修复失败: ' + e.message, true);
-    // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
+    loadAll('auto');
   }
 }
 
 async function stopRecord(id) {
   recLastInteract = 0;
-  try { await api('/recordings/' + encodeURIComponent(id) + '/stop', { method: 'POST' }); toast('已停止录制'); // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false); }
+  try { await api('/recordings/' + encodeURIComponent(id) + '/stop', { method: 'POST' }); toast('已停止录制'); loadAll('auto'); }
   catch (e) { toast('操作失败: ' + e.message, true); }
 }
 async function delRec(id, file) {
   recLastInteract = 0;
   if (!confirm('删除录像 ' + file + '？此操作会删除文件。')) return;
-  try { await api('/recordings/' + encodeURIComponent(id), { method: 'DELETE' }); toast('已删除'); // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false); }
+  try { await api('/recordings/' + encodeURIComponent(id), { method: 'DELETE' }); toast('已删除'); loadAll('auto'); }
   catch (e) { toast('删除失败: ' + e.message, true); }
 }
 
@@ -1143,8 +1189,7 @@ async function saveSettings() {
     });
     // 改过密钥就立刻换用新值：否则本页下一次请求仍带旧密钥 → 401 → 白弹一次输入框
     if (newKey && newKey !== ACCESS_KEY) setAccessKey(newKey);
-    toast('设置已保存'); // 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
+    toast('设置已保存'); loadAll('auto');
   } catch (e) { toast('保存失败: ' + e.message, true); }
 }
 
@@ -1179,8 +1224,8 @@ function openModal(title, bodyHTML, onOk, size) {
   return modal;
 }
 
-function changeKey() {
-  if (askAccessKey('修改访问密钥')) { toast('密钥已更新'); loadAll(true); }
+async function changeKey() {
+  if (await askAccessKey('修改访问密钥')) { toast('密钥已更新'); loadAll('manual'); }
 }
 
 // ---------- 启动 ----------
@@ -1193,8 +1238,8 @@ document.getElementById('tabs').addEventListener('click', e => {
   document.getElementById('p-' + b.dataset.tab).classList.add('active');
 });
 
-// 首次进入若还没有密钥，先直接试一次：服务端若未启用防护会正常返回；401 会自动弹框
-loadAll(false);
+// 首屏：缺密钥时只弹一次输入框（并发 401 共用一次输入，见 askAccessKey 注释）
+loadAll('boot');
 </script>
 </body>
 </html>

@@ -112,13 +112,35 @@ func configTokenWant() string {
 	return envOr("JETDESK_CONFIG_TOKEN", "jetool")
 }
 
-// keyOK 校验访问密钥。密钥为空时视为不启用防护（兼容旧部署）。
-func (a *API) keyOK(r *http.Request) bool {
-	want := a.store.AccessKey()
-	if want == "" {
+// keyMatches 判定「客户端送来的密钥」是否等于「当前生效口令」。
+//
+// 为什么要容错一层 URL 解码：浏览器里 <video>/HLS/播放器页都没法加自定义请求头，
+// 只能靠 Cookie `jsk` 带密钥；而前端写 cookie 必须 encodeURIComponent（否则口令里的
+// 中文、空格、分号、百分号会把 cookie 写坏），cookie 值又不像 `?key=` 那样被服务端自动
+// 解码 —— 结果就是：口令含非 ASCII 字符时，走 X-Access-Key 头的 API 一切正常，
+// 走 cookie 的播放链路却一直 401。这里同时接受「原文」与「URL 解码后」两种写法。
+//
+// 注意这不是放宽口令：解码前后仍是同一个秘密，只是允许它被 URL 编码过；
+// 认证方本来就在本地持有 want，不做任何远程推断。
+func keyMatches(sent, want string) bool {
+	if want == "" { // 未启用防护（兼容旧部署）
 		return true
 	}
-	return accessKeyOf(r) == want
+	if sent == "" {
+		return false
+	}
+	if sent == want {
+		return true
+	}
+	if d, err := url.QueryUnescape(sent); err == nil && d == want {
+		return true
+	}
+	return false
+}
+
+// keyOK 校验访问密钥。密钥为空时视为不启用防护（兼容旧部署）。
+func (a *API) keyOK(r *http.Request) bool {
+	return keyMatches(accessKeyOf(r), a.store.AccessKey())
 }
 
 // auth 是对外的鉴权中间件：未通过一律 401，并告诉调用方该怎么带 key。
@@ -1133,7 +1155,8 @@ func (a *API) handleHook(w http.ResponseWriter, r *http.Request, action string) 
 		want := a.store.PublishKey()
 		if want != "" {
 			got := parseParamKey(in.Param)
-			if got != want {
+			// 与 keyOK 同一套比较：客户端可能把口令 URL 编码后写进推流地址
+			if !keyMatches(got, want) {
 				log.Printf("拒绝推流 %s：密钥%s", key, orEmpty(got, "缺失"))
 				writeJSON(w, 200, map[string]int{"code": 1})
 				return
