@@ -56,6 +56,13 @@
   .card .rows{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;margin:10px 0;font-size:12px}
   .card .rows .k{color:var(--muted)}
   .thumb{width:100%;aspect-ratio:16/9;background:#000;border-radius:8px;object-fit:contain;display:block}
+  /* 手机端：录像不直接加载原片，先放一个可点的占位（大文件 + Level 5.0 手机会播不动） */
+  .thumb.tap{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+    cursor:pointer;color:#cbd5e1;border:1px solid var(--line)}
+  .thumb.tap:active{background:#111a2b}
+  .thumb .tap-play{font-size:30px;line-height:1}
+  .thumb .tap-tip{font-size:12px;opacity:.85;padding:0 14px;text-align:center}
+  .thumb .tap-sub{font-size:11px;opacity:.55;padding:0 14px;text-align:center}
   .modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.45);display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;z-index:50;overflow:auto}
   .modal{background:#fff;border-radius:12px;width:100%;max-width:720px;box-shadow:0 20px 50px rgba(16,24,40,.2)}
   .modal.wide{max-width:980px}
@@ -506,8 +513,11 @@ function renderHead() {
 // ---------- 直播流 ----------
 // 播放器页走控制面反代（/players/ → SRS:8080），因此用当前访问地址即可。
 // 注意：SRS 的播放器页只有带 autostart=true 才会自动播放，否则只显示一个空 URL 输入框。
+//
+// 地址一律取 location.origin：局域网访问得到局域网 IP，VPN/域名访问得到对应地址，
+// 不会因为「对外地址」被写死成某一套网络而让另一套网络打不开。
 function playerURL(app, stream, suffix) {
-  const base = (S.settings.public_base || location.origin).replace(/\/$/, '');
+  const base = location.origin.replace(/\/$/, '');
   const tail = (suffix === undefined) ? '.flv' : suffix;
   const q = 'autostart=true&schema=http&app=' + encodeURIComponent(app) + '&stream=' + encodeURIComponent(stream) + tail;
   return withKey(base + '/players/srs_player.html?' + q);
@@ -561,8 +571,10 @@ function rtmpPortTrusted() {
 }
 
 // 直播流地址（相对当前站点，经反代命中 SRS 的 HTTP-FLV / HLS）
+// 同样用 location.origin：控制面已在 1986 端口反代 SRS 的 8080，
+// 所以无论从局域网 IP、VPN IP 还是域名访问，填出来的都是「当前能访问的那个地址」。
 function streamURLs(app, stream) {
-  const base = (S.settings.public_base || '').replace(/\/$/, '');
+  const base = location.origin.replace(/\/$/, '');
   return {
     flv: withKey(base + '/' + app + '/' + stream + '.flv'),
     hls: withKey(base + '/' + app + '/' + stream + '.m3u8'),
@@ -1017,7 +1029,8 @@ function renderRecordings(force) {
 
   // 计算内容指纹：只有文件集合、录制状态、大小（MB）、时长（秒）变化时才重绘
   const fp = recs.map(r => [r.id, r.active ? 1 : 0, Math.floor((r.size || 0) / 1048576),
-                            Math.round(r.duration || 0), r.needs_repair ? 1 : 0].join(':')).join('|');
+                            Math.round(r.duration || 0), r.needs_repair ? 1 : 0,
+                            r.has_mobile ? 1 : 0].join(':')).join('|');
   const playing = anyVideoPlaying();
   const recentlyTouched = (Date.now() - recLastInteract) < 15000;
   if (!force && (fp === recFingerprint || playing || recentlyTouched)) {
@@ -1054,11 +1067,21 @@ function renderRecordings(force) {
     }
 
     const short = (r.duration && r.duration < 3);
+    // 手机端不直接挂原片：1GB+ 整段 MP4、H.264 Level 5.0、9Mbps 这类参数手机浏览器基本播不动，
+    // 先给一个可点的占位，点开后再问「要不要转成手机兼容版」。
+    const mediaHTML = MOBILE
+      ? `<div class="thumb tap" data-id="${esc(r.id)}" data-file="${esc(r.file)}" onclick="askTranscode(this)">
+           <span class="tap-play">▶</span>
+           <span class="tap-tip">${r.has_mobile ? '播放（手机版）' : '点击播放'}</span>
+           <span class="tap-sub">${fmtBytes(r.size)}${r.has_mobile ? ' · 已转码' : ''}</span>
+         </div>`
+      : `<video class="thumb" controls preload="metadata" src="/media/${encodeURIComponent(r.file)}"></video>`;
     return `<div class="card">
-      <video class="thumb" controls preload="metadata" src="/media/${encodeURIComponent(r.file)}"></video>
+      ${mediaHTML}
       <h3 style="margin-top:10px">${esc(r.stream)} ${r.active ? '<span class="badge run">录制中</span>' : ''}
         ${r.needs_repair ? '<span class="badge warn">未收尾</span>' : ''}
-        ${short ? '<span class="badge warn">时长短</span>' : ''}</h3>
+        ${short ? '<span class="badge warn">时长短</span>' : ''}
+        ${r.has_mobile ? '<span class="badge">手机版</span>' : ''}</h3>
       ${r.needs_repair ? '<div class="hint" style="color:var(--warn)">这个文件没有正常收尾（录制被中断），播放可能只能到中断点。点「修复」重新封装即可完整播放。</div>' : ''}
       <div class="rows">
         <span class="k">开始</span><span>${fmtTime(r.started_at)}</span>
@@ -1095,6 +1118,158 @@ async function playHLS(btn, id) {
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '手机播放'; }
   }
+}
+
+// ---------- 手机端：录像播放 + 内置转码 ----------
+//
+// 背景：手机浏览器（微信 X5 / Android WebView）普遍只支持到 H.264 Level 4.x，
+// 而手机竖屏推流常见 1080×2176（宏块 9248/帧）+ 40fps + 9Mbps，必须 Level 5.0 才能解，
+// 再加上整段文件动辄 1GB 以上，直接播基本黑屏或卡死。
+// 所以手机端先给占位，点开时询问是否转一份 720p/30fps/Level 4.0 的「手机兼容版」。
+const MOBILE = /Android|iPhone|iPad|iPod|Windows Phone|HarmonyOS|OpenHarmony/i.test(navigator.userAgent)
+  || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(navigator.userAgent)); // iPadOS 13+ 伪装成 Mac
+
+// 把占位换成真正的 <video>（手机上只在确认要播时才挂源，避免白拉大文件）
+function mountVideo(card, url) {
+  const old = card.querySelector('.thumb');
+  const v = document.createElement('video');
+  v.className = 'thumb';
+  v.controls = true;
+  v.autoplay = true;
+  v.playsInline = true;
+  v.preload = 'metadata';
+  v.src = url;
+  if (old) card.replaceChild(v, old); else card.insertBefore(v, card.firstChild);
+  const p = v.play();
+  if (p && p.catch) p.catch(() => {});   // 自动播放被拦时保留控制条，用户手点即可
+  return v;
+}
+
+// 把源参数翻译成一句人话，解释「为什么建议转码」
+function describeQuality(info) {
+  const i = info.info || {};
+  const bits = [];
+  if (i.width && i.height) bits.push(i.width + '×' + i.height);
+  if (i.level) bits.push('H.264 Level ' + (i.level / 10).toFixed(1));
+  if (i.fps) bits.push(i.fps.toFixed(1) + 'fps');
+  if (info.size) bits.push(fmtBytes(info.size));
+  let html = bits.length ? '<b>原始参数：</b>' + bits.join(' · ') + '<br>' : '';
+  if (info.needs_transcode) {
+    html += '这组参数超出多数手机浏览器的解码范围（微信内置浏览器尤其明显），整段文件也偏大，'
+         +  '直接播放很可能黑屏、卡住或只播几秒。';
+  } else {
+    html += '手机浏览器对较大的整段 MP4 支持不算好，直接播放可能很慢或中途卡住。';
+  }
+  html += '<br><br><b>转码</b>会另存一份 720p / 30fps / Level 4.0 的副本，原片保持不动；'
+       +  '转码期间可以关闭本页，完成后回到列表点开即可。';
+  return html;
+}
+
+// 点占位：已转码直接播、转码中显示进度、否则先问用户
+async function askTranscode(el) {
+  const id = el.dataset.id;
+  const file = el.dataset.file;
+  const card = el.parentElement;
+  const tip = el.querySelector('.tap-tip');
+  if (tip) tip.textContent = '检查中…';
+
+  let info = {};
+  try {
+    info = await api('/recordings/' + encodeURIComponent(id) + '/transcode');
+  } catch (e) {
+    info = {};
+  }
+
+  if (info.status === 'done' && info.url) {          // 之前转过：直接用手机版，不再打扰
+    mountVideo(card, info.url);
+    return;
+  }
+  if (info.status === 'running') {                    // 已有任务在跑：接上它的进度
+    showTranscodeProgress(card, id, info.progress || 0, false);
+    return;
+  }
+  if (tip) tip.textContent = MOBILE && info.has_mobile ? '播放（手机版）' : '点击播放';
+
+  const m = openModal('在手机上播放这段录像？', `
+    <div class="hint" style="line-height:1.75">${describeQuality(info)}</div>
+    <div class="toolbar" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn sm" id="t-cancel">取消</button>
+      <button class="btn sm" id="t-raw">直接播原片</button>
+      <button class="btn sm primary" id="t-go">转码后播放</button>
+    </div>`, null, '');
+  m.querySelector('#t-cancel').onclick = () => m.close();
+  m.querySelector('#t-raw').onclick = () => {
+    m.close();
+    mountVideo(card, '/media/' + encodeURIComponent(file));
+  };
+  m.querySelector('#t-go').onclick = () => {
+    m.close();
+    showTranscodeProgress(card, id, 0, true);
+  };
+}
+
+// 进度窗：必要时触发转码，然后轮询状态直到 done / failed
+function showTranscodeProgress(card, id, initial, start) {
+  const thumb = card.querySelector('.thumb');
+  const tip = thumb && thumb.querySelector('.tap-tip');
+  const sub = thumb && thumb.querySelector('.tap-sub');
+  if (tip) tip.textContent = '转码中 ' + (initial || 0) + '%';
+  if (sub) sub.textContent = '原片保持不动';
+
+  const m = openModal('正在转码为手机兼容版', `
+    <div class="hint">只读原片、另存一份手机版；完成后自动开始播放，原片不会被修改。</div>
+    <div style="margin:16px 0 6px;display:flex;align-items:center;gap:10px">
+      <div style="flex:1;height:8px;background:#e5e7eb;border-radius:99px;overflow:hidden">
+        <div id="tc-bar" style="height:100%;width:${initial || 0}%;background:var(--accent);transition:width .4s"></div>
+      </div>
+      <span id="tc-pct" style="font-size:13px;min-width:44px;text-align:right">${initial || 0}%</span>
+    </div>
+    <div class="hint" id="tc-msg" style="font-size:12px;min-height:18px"></div>
+    <div class="toolbar" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn sm" id="tc-close">后台进行</button>
+    </div>`, null, '');
+  m.querySelector('#tc-close').onclick = () => m.close();
+
+  if (start) {
+    api('/recordings/' + encodeURIComponent(id) + '/transcode', { method: 'POST' })
+      .then(r => {
+        if (r && r.status === 'done' && r.url) { /* 已存在，轮询会立刻拿到 done */ }
+      })
+      .catch(e => {
+        const msg = document.getElementById('tc-msg');
+        if (msg) msg.textContent = '启动失败：' + e.message;
+        if (tip) tip.textContent = '转码失败，点击重试';
+      });
+  }
+
+  const timer = setInterval(async () => {
+    let st = {};
+    try {
+      st = await api('/recordings/' + encodeURIComponent(id) + '/transcode', {}, 0);
+    } catch (e) {
+      return;   // 网络抖动：下一轮再试
+    }
+    const pct = st.progress || 0;
+    const bar = document.getElementById('tc-bar');
+    const pctEl = document.getElementById('tc-pct');
+    if (bar) bar.style.width = pct + '%';
+    if (pctEl) pctEl.textContent = pct + '%';
+    if (tip) tip.textContent = '转码中 ' + pct + '%';
+
+    if (st.status === 'done' && st.url) {
+      clearInterval(timer);
+      const msg = document.getElementById('tc-msg');
+      if (msg) msg.textContent = '转码完成，正在加载…';
+      m.close();
+      mountVideo(card, st.url);
+      toast('转码完成');
+    } else if (st.status === 'failed') {
+      clearInterval(timer);
+      const msg = document.getElementById('tc-msg');
+      if (msg) msg.textContent = '转码失败：' + (st.error || '未知错误');
+      if (tip) tip.textContent = '转码失败，点击重试';
+    }
+  }, 1500);
 }
 
 // 打开一个只含播放器 iframe 的弹窗
@@ -1152,8 +1327,8 @@ function renderSettings(force) {
       <label for="s-auto" style="margin:0">有流推上来就自动录制</label></div>
     <div class="field" style="margin-top:12px"><label>录像分段时长（分钟，0 表示不分段）</label>
       <input type="number" id="s-seg" min="0" max="720" value="${s.record_segment_minutes || 0}"></div>
-    <div class="field"><label>对外访问地址（用于生成播放链接，如 http://192.168.1.10:8080）</label>
-      <input type="text" id="s-public" value="${esc(s.public_base || '')}" placeholder="留空则按当前访问地址自动推断"></div>
+    <div class="field"><label>对外导出地址（可选，仅用于给外部系统生成链接）</label>
+      <input type="text" id="s-public" value="${esc(s.public_base || '')}" placeholder="建议留空；控制台内播放/预览始终使用当前访问地址"></div>
     <div class="row2">
       <div class="field"><label>SRS API 地址（内部）</label><input type="text" id="s-srs" value="${esc(s.srs_api || '')}"></div>
       <div class="field"><label>本地 RTMP 基地址</label><input type="text" id="s-rtmp" value="${esc(s.rtmp_base || '')}"></div>

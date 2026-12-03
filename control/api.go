@@ -50,10 +50,21 @@ func readJSON(r *http.Request, v interface{}) error {
 
 // publicBase 计算对外可访问的 HTTP 地址（用于播放 FLV/HLS）。
 func (a *API) publicBase(r *http.Request) string {
-	// 配置了对外地址就用它；否则返回空，由前端用「当前访问地址 + 反代路径」拼播放链接，
-	// 这样无论 SRS 的 8080 映射到宿主机哪个端口都能播放。
-	if s := a.store.Settings().PublicBase; s != "" {
+	// 优先用显式配置的对外地址（部署在域名 / 反向代理后面时用）。
+	if s := strings.TrimSpace(a.store.Settings().PublicBase); s != "" {
 		return strings.TrimRight(s, "/")
+	}
+	// 没配就按「本次请求的 Host」推断：局域网访问得到局域网 IP，VPN/域名访问得到对应地址。
+	// 早期这里直接返回空串，凡是依赖该字段的调用方就只能拿到相对路径或干脆没有地址。
+	if r == nil {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	if host := strings.TrimSpace(r.Host); host != "" {
+		return scheme + "://" + host
 	}
 	return ""
 }
@@ -837,6 +848,25 @@ func (a *API) handleRecordingByID(w http.ResponseWriter, r *http.Request, rest s
 		}
 		writeJSON(w, 200, map[string]string{"id": id2, "url": url})
 		return
+	case "transcode":
+		// 手机兼容版（转码）：
+		//   GET  → 查状态 + 源参数 + 是否需要转码（前端弹窗用这个信息解释原因）
+		//   POST → 启动转码（幂等：已转过直接返回 done，正在跑返回当前进度）
+		if r.Method == http.MethodGet {
+			writeJSON(w, 200, a.transcodeInfo(id))
+			return
+		}
+		job, err := a.rec.Transcode(id)
+		if err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+		out := a.transcodeInfo(id)
+		out["status"] = job.Status
+		out["progress"] = job.Progress
+		out["url"] = job.URL
+		writeJSON(w, 200, out)
+		return
 	case "repair":
 		// 重新转封装：修复索引/时长，让浏览器能正常播放与拖动
 		m, err := a.rec.Repair(id)
@@ -870,6 +900,45 @@ func (a *API) handleRecordingByID(w http.ResponseWriter, r *http.Request, rest s
 	default:
 		writeErr(w, 405, errors.New("方法不支持"))
 	}
+}
+
+// transcodeInfo 汇总一段录像的转码状态、源参数与「是否值得转码」。
+// 前端在手机上点播放时先拿这份信息，弹窗里能说清为什么建议转。
+func (a *API) transcodeInfo(id string) map[string]interface{} {
+	out := map[string]interface{}{"id": id, "status": "idle", "progress": 0}
+	m, ok := a.rec.Get(id)
+	if !ok {
+		out["error"] = "录像不存在"
+		return out
+	}
+	job := a.rec.TranscodeStatus(id)
+	out["status"] = job.Status
+	out["progress"] = job.Progress
+	out["active"] = m.Active
+	out["size"] = m.Size
+	out["duration"] = m.Duration
+	if job.URL != "" {
+		out["url"] = job.URL
+	}
+	if job.Error != "" {
+		out["error"] = job.Error
+	}
+	// 磁盘已有产物：一律按 done 呈现，前端可直接播
+	if name, has := a.rec.HasMobile(id); has {
+		out["status"] = "done"
+		out["progress"] = 100
+		out["url"] = "/media/" + name
+		out["has_mobile"] = true
+	}
+	// 源参数只在非运行态探针，避免前端轮询时反复读大文件
+	if job.Status != "running" && !m.Active {
+		if p := a.rec.SourcePath(id); p != "" {
+			vi := a.rec.probeVideo(p)
+			out["info"] = vi
+			out["needs_transcode"] = NeedsMobileTranscode(vi, m.Size)
+		}
+	}
+	return out
 }
 
 // serveMedia 提供录像播放（支持 Range，可拖动进度条）。
