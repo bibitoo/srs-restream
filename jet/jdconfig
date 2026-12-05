@@ -25,7 +25,7 @@
       "keyQuery": "key"
     }
   ],
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "基于 SRS 的推流服务器：接收 RTMP 推流，支持转推第三方平台、多路混流（宫格/画中画/圆窗口）、自动录制与录像回放。",
   "applicationIds": [
     "jetool-trail",

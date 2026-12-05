@@ -420,7 +420,11 @@ function openPreview(app, stream, title) {
 }
 
 function copyText(text) {
-  const full = text.indexOf('http') === 0 ? text : location.origin + (text[0] === '/' ? '' : '/') + text;
+  // 只给「站内相对路径」补 origin；带协议的地址（http/https/rtmp/rtmps…）原样复制。
+  // 早期只认 http 开头，结果推流地址 rtmp://… 被当成相对路径，拼成了
+  // http://<host>:1986/rtmp://… 这种四不像。
+  const hasScheme = /^[a-z][a-z0-9+.\-]*:\/\//i.test(text);
+  const full = hasScheme ? text : location.origin + (text[0] === '/' ? '' : '/') + text;
   const done = () => toast('已复制: ' + full);
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(full).then(done).catch(() => fallback());
